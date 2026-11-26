@@ -1,12 +1,15 @@
 """
 app.py - Main entry point for the Smart Resume Analyzer Flask backend.
-Modules 1-4: Upload, text extraction, 100-pt Resume Scoring, 4-Role ATS Checker, and Smart Feedback.
+Modules 1-5: Ingestion, NLP parsing, 100-pt scoring, 4-role ATS checking, smart feedback,
+and responsive HTML/Tailwind dashboard.
 """
 
 from datetime import datetime
+import html
 import os
+import re
 import uuid
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, redirect, render_template, request, url_for
 from werkzeug.utils import secure_filename
 
 from analyzer import (
@@ -40,6 +43,21 @@ def _safe_remove(file_path: str) -> None:
         pass
 
 
+def highlight_keywords_in_text(raw_text: str, matched_keywords: list) -> str:
+    """Safely escape HTML and highlight matched ATS keywords in green."""
+    if not raw_text:
+        return ""
+
+    escaped = html.escape(raw_text)
+    for kw in matched_keywords:
+        pattern = re.compile(rf"\b({re.escape(kw)})\b", re.IGNORECASE)
+        escaped = pattern.sub(
+            r'<mark class="bg-emerald-400 text-slate-950 font-bold px-1 rounded">\1</mark>',
+            escaped,
+        )
+    return escaped
+
+
 def create_app(test_config=None) -> Flask:
     """Application factory for Flask server."""
     app = Flask(
@@ -68,30 +86,80 @@ def create_app(test_config=None) -> Flask:
         )
 
     # ---------------------------------------------------------
-    # Routes
+    # Frontend Page Routes (Module 5)
     # ---------------------------------------------------------
 
     @app.route("/", methods=["GET"])
-    def index():
-        return jsonify(
-            {
-                "project": "Smart Resume Analyzer with AI-Based Feedback",
-                "status": "online",
-                "message": "Flask backend and SQLite database initialized successfully.",
-                "database": os.path.basename(app.config["DATABASE"]),
-                "allowed_extensions": sorted(list(ALLOWED_EXTENSIONS)),
-                "max_upload_size_mb": app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024),
-                "supported_roles": list(TARGET_ROLES.keys()),
-                "endpoints": {
-                    "health": "GET /api/health",
-                    "roles": "GET /api/roles",
-                    "upload": "POST /api/upload",
-                    "analyze": "POST /api/analyze/<id>",
-                    "list_resumes": "GET /api/resumes",
-                    "resume_detail": "GET /api/resumes/<id>",
-                },
-            }
+    def home():
+        """Home page with drag-and-drop resume upload form and role selector."""
+        # Serve JSON if client does not accept HTML or explicitly requests JSON (e.g. API clients, curl, tests)
+        accepts_html = "text/html" in request.accept_mimetypes
+        if not accepts_html or request.headers.get("Accept") == "application/json" or request.args.get("format") == "json":
+            return jsonify(
+                {
+                    "project": "Smart Resume Analyzer with AI-Based Feedback",
+                    "status": "online",
+                    "message": "Flask backend and SQLite database initialized successfully.",
+                    "database": os.path.basename(app.config["DATABASE"]),
+                    "allowed_extensions": sorted(list(ALLOWED_EXTENSIONS)),
+                    "supported_roles": list(TARGET_ROLES.keys()),
+                    "endpoints": {
+                        "health": "/api/health",
+                        "roles": "/api/roles",
+                        "upload": "/api/upload",
+                        "analyze": "/api/analyze/<id>",
+                        "list_resumes": "/api/resumes",
+                        "resume_detail": "/api/resumes/<id>",
+                    },
+                }
+            )
+
+        roles_list = list(TARGET_ROLES.keys())
+        recent_resumes = get_all_resumes(limit=5, db_path=app.config["DATABASE"])
+        return render_template(
+            "index.html",
+            roles=roles_list,
+            roles_data=TARGET_ROLES,
+            recent_resumes=recent_resumes,
         )
+
+    @app.route("/dashboard/<int:resume_id>", methods=["GET"])
+    def dashboard(resume_id: int):
+        """Interactive Results Dashboard displaying scores, gauges, radar chart, and feedback."""
+        resume = get_resume(resume_id, parse_json=True, db_path=app.config["DATABASE"])
+        if not resume:
+            return render_template(
+                "index.html",
+                roles=list(TARGET_ROLES.keys()),
+                roles_data=TARGET_ROLES,
+                recent_resumes=[],
+                error=f"Resume #{resume_id} not found.",
+            ), 404
+
+        extracted_text = resume.get("extracted_text") or ""
+        target_role = request.args.get("role") or request.args.get("target_role")
+        if target_role not in TARGET_ROLES:
+            target_role = "Data Analyst"  # sensible default
+
+        # Run complete analysis
+        analysis = analyzer.analyze_resume(extracted_text, target_role=target_role)
+
+        # Highlight matched skills in raw text
+        matched_skills = analysis.get("ats_analysis", {}).get("matched_skills", [])
+        highlighted = highlight_keywords_in_text(extracted_text, matched_skills)
+
+        return render_template(
+            "dashboard.html",
+            resume=resume,
+            analysis=analysis,
+            target_role=target_role,
+            available_roles=list(TARGET_ROLES.keys()),
+            highlighted_text=highlighted,
+        )
+
+    # ---------------------------------------------------------
+    # REST API Endpoints
+    # ---------------------------------------------------------
 
     @app.route("/api/health", methods=["GET"])
     def health():
@@ -139,10 +207,10 @@ def create_app(test_config=None) -> Flask:
     @app.route("/api/upload", methods=["POST"])
     def upload_resume():
         """
-        Upload, extract, and optionally analyze a resume file.
-        Accepts form-data:
-        - file: resume file (.pdf or .docx)
-        - target_role: optional role ('Data Analyst', 'Web Developer', 'AI Engineer', 'Cloud Engineer')
+        Upload, extract, and analyze a resume file (.pdf or .docx).
+        Accepts multipart/form-data:
+        - file: resume document
+        - target_role: optional role string
         """
         if "file" not in request.files:
             return (
@@ -182,7 +250,6 @@ def create_app(test_config=None) -> Flask:
         except Exception as e:
             return jsonify({"success": False, "error": f"Failed to save uploaded file: {str(e)}"}), 500
 
-        # Extract text and run analysis
         target_role = request.form.get("target_role")
         if target_role and target_role not in TARGET_ROLES:
             _safe_remove(saved_path)
@@ -230,7 +297,6 @@ def create_app(test_config=None) -> Flask:
                 db_path=app.config["DATABASE"],
             )
 
-            # Update analysis scores and feedback in DB
             update_resume_analysis(
                 resume_id=resume_id,
                 extracted_text=extracted_text,
@@ -258,6 +324,7 @@ def create_app(test_config=None) -> Flask:
                     "resume_id": resume_id,
                     "filename": original_filename,
                     "file_type": file_ext,
+                    "target_role": target_role or analysis_result["ats_analysis"]["target_role"],
                     "overall_score": analysis_result["overall_score"],
                     "section_scores": analysis_result["section_scores"],
                     "feedback": analysis_result["feedback"],
@@ -276,10 +343,6 @@ def create_app(test_config=None) -> Flask:
 
     @app.route("/api/analyze/<int:resume_id>", methods=["POST"])
     def analyze_resume_endpoint(resume_id: int):
-        """
-        Run or re-run analysis on an existing resume against a specific target role.
-        Expects optional JSON: {"target_role": "Data Analyst"}.
-        """
         resume = get_resume(resume_id, parse_json=True, db_path=app.config["DATABASE"])
         if not resume:
             return jsonify({"success": False, "error": f"Resume ID {resume_id} not found."}), 404
@@ -288,7 +351,6 @@ def create_app(test_config=None) -> Flask:
         if not extracted_text:
             return jsonify({"success": False, "error": "Resume has no extracted text to analyze."}), 422
 
-        # Extract target_role from JSON body or query param
         data = request.get_json(silent=True) or {}
         target_role = data.get("target_role") or request.args.get("target_role")
 
@@ -305,7 +367,6 @@ def create_app(test_config=None) -> Flask:
 
         try:
             analysis = analyzer.analyze_resume(extracted_text, target_role=target_role)
-            # Update database record
             update_resume_analysis(
                 resume_id=resume_id,
                 extracted_text=extracted_text,
@@ -316,15 +377,7 @@ def create_app(test_config=None) -> Flask:
                 db_path=app.config["DATABASE"],
             )
         except Exception as e:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "error": f"Analysis failed: {str(e)}",
-                    }
-                ),
-                500,
-            )
+            return jsonify({"success": False, "error": f"Analysis failed: {str(e)}"}), 500
 
         return (
             jsonify(
@@ -332,6 +385,7 @@ def create_app(test_config=None) -> Flask:
                     "success": True,
                     "resume_id": resume_id,
                     "filename": resume["filename"],
+                    "target_role": target_role,
                     "overall_score": analysis["overall_score"],
                     "section_scores": analysis["section_scores"],
                     "feedback": analysis["feedback"],
@@ -366,6 +420,17 @@ def create_app(test_config=None) -> Flask:
 
     @app.errorhandler(404)
     def not_found(error):
+        if request.accept_mimetypes.accept_html and not request.path.startswith("/api/"):
+            return (
+                render_template(
+                    "index.html",
+                    roles=list(TARGET_ROLES.keys()),
+                    roles_data=TARGET_ROLES,
+                    recent_resumes=[],
+                    error="Page not found.",
+                ),
+                404,
+            )
         return jsonify({"success": False, "error": "Resource not found"}), 404
 
     @app.errorhandler(413)

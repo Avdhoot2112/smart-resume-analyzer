@@ -1,0 +1,187 @@
+{% extends "base.html" %}
+
+{% block title %}Upload Resume - Smart Resume Analyzer{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl mx-auto space-y-10">
+
+  <!-- Hero Header -->
+  <div class="text-center space-y-3 pt-4 sm:pt-8">
+    <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold tracking-wide uppercase">
+      <svg class="w-4 h-4 text-emerald-600" fill="currentColor" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/>
+      </svg>
+      Capstone Project • Rule-Based AI Engine
+    </div>
+    <h1 class="text-3xl sm:text-5xl font-extrabold text-slate-900 tracking-tight">
+      Smart Resume Analyzer & <span class="bg-gradient-to-r from-emerald-600 to-teal-500 bg-clip-text text-transparent">ATS Feedback</span>
+    </h1>
+    <p class="text-slate-600 max-w-2xl mx-auto text-base sm:text-lg">
+      Evaluate your resume with a 100-point scoring algorithm, verify keyword alignment against industry target roles, and get actionable improvement recommendations.
+    </p>
+  </div>
+
+  <!-- Main Upload Card -->
+  <div class="bg-white rounded-2xl shadow-xl shadow-slate-200/50 border border-slate-200 p-6 sm:p-10 relative overflow-hidden">
+
+    <!-- Client-Side Alert Banner (Hidden by default) -->
+    <div id="errorBanner" class="hidden mb-6 p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-sm flex items-start gap-3 animate-fade-in">
+      <svg class="w-5 h-5 text-rose-600 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
+      </svg>
+      <div id="errorMessage" class="flex-1 font-medium"></div>
+      <button type="button" onclick="hideError()" class="text-rose-500 hover:text-rose-700">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <form id="uploadForm" class="space-y-6">
+
+      <!-- Step 1: Target Role Selector -->
+      <div>
+        <label for="targetRole" class="block text-sm font-bold text-slate-800 mb-2 flex items-center justify-between">
+          <span>1. Select Your Target Job Role</span>
+          <span class="text-xs font-normal text-slate-500">Required for ATS Match</span>
+        </label>
+        <div class="relative">
+          <select id="targetRole" name="target_role" required class="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-800 font-medium text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 focus:bg-white outline-none transition-all appearance-none cursor-pointer">
+            <option value="" disabled selected>-- Choose a Target Role --</option>
+            {% for role in roles %}
+            <option value="{{ role }}">{{ role }}</option>
+            {% endfor %}
+          </select>
+          <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-4 text-slate-500">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 2: Drag and Drop Upload Zone -->
+      <div>
+        <label class="block text-sm font-bold text-slate-800 mb-2 flex items-center justify-between">
+          <span>2. Upload Resume Document</span>
+          <span class="text-xs font-normal text-slate-500">PDF or DOCX (Max 5MB)</span>
+        </label>
+
+        <!-- Dropzone Container -->
+        <div id="dropzone" class="border-2 border-dashed border-slate-300 hover:border-emerald-500 rounded-2xl p-8 sm:p-12 text-center transition-all bg-slate-50/50 hover:bg-emerald-50/30 cursor-pointer group">
+          <input type="file" id="resumeFileInput" name="file" accept=".pdf,.docx" class="hidden">
+          
+          <div id="dropzoneEmpty" class="space-y-3">
+            <div class="w-16 h-16 mx-auto rounded-2xl bg-white border border-slate-200 shadow-sm flex items-center justify-center text-slate-400 group-hover:text-emerald-600 group-hover:scale-110 group-hover:border-emerald-300 transition-all">
+              <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/>
+              </svg>
+            </div>
+            <div>
+              <p class="text-sm font-semibold text-slate-800">
+                <span class="text-emerald-600 underline group-hover:text-emerald-700">Click to browse</span> or drag and drop your file here
+              </p>
+              <p class="text-xs text-slate-500 mt-1">Supports PDF (.pdf) and Word (.docx) resumes up to 5 MB</p>
+            </div>
+          </div>
+
+          <!-- Selected File Preview Container (hidden until file chosen) -->
+          <div id="dropzoneSelected" class="hidden items-center justify-between p-4 bg-white rounded-xl border border-emerald-200 shadow-sm">
+            <div class="flex items-center gap-3 text-left overflow-hidden">
+              <div id="fileTypeBadge" class="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-700 font-bold text-xs flex items-center justify-center shrink-0">
+                PDF
+              </div>
+              <div class="truncate">
+                <p id="selectedFileName" class="text-sm font-bold text-slate-800 truncate"></p>
+                <p id="selectedFileSize" class="text-xs text-slate-500"></p>
+              </div>
+            </div>
+            <button type="button" id="removeFileBtn" class="p-2 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors shrink-0">
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+            </button>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- Submit Button -->
+      <div>
+        <button type="submit" id="submitBtn" class="w-full py-4 px-6 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-bold text-base shadow-lg shadow-emerald-600/25 transition-all transform hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none flex items-center justify-center gap-2">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"/>
+          </svg>
+          Analyze Resume Now
+        </button>
+      </div>
+
+    </form>
+
+    <!-- Processing / Loading Overlay (Hidden by default) -->
+    <div id="loadingOverlay" class="hidden absolute inset-0 bg-white/95 backdrop-blur-sm z-30 flex flex-col items-center justify-center p-6 text-center animate-fade-in">
+      <div class="relative w-20 h-20 mb-6">
+        <div class="absolute inset-0 rounded-full border-4 border-slate-200"></div>
+        <div class="absolute inset-0 rounded-full border-4 border-emerald-600 border-t-transparent animate-spin"></div>
+        <div class="absolute inset-0 flex items-center justify-center text-emerald-600">
+          <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
+        </div>
+      </div>
+      <h3 class="text-xl font-bold text-slate-900 mb-1">Analyzing Your Resume...</h3>
+      <p id="loadingStatusText" class="text-sm text-slate-600 max-w-sm">Extracting text, computing section quality scores, and checking ATS keywords...</p>
+    </div>
+
+  </div>
+
+  <!-- Role Taxonomies Quick Reference -->
+  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+    {% for role_name, skills_list in roles_data.items() %}
+    <div class="bg-white rounded-xl p-4 border border-slate-200 shadow-sm space-y-2">
+      <div class="flex items-center gap-2 font-bold text-slate-800 text-sm">
+        <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+        {{ role_name }}
+      </div>
+      <p class="text-xs text-slate-500 line-clamp-2">
+        {{ skills_list | join(', ') }}
+      </p>
+    </div>
+    {% endfor %}
+  </div>
+
+  <!-- Previously Analyzed Resumes (if any) -->
+  {% if recent_resumes %}
+  <div class="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+    <div class="flex items-center justify-between">
+      <h3 class="text-base font-bold text-slate-900 flex items-center gap-2">
+        <svg class="w-5 h-5 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+        Recent Analyses
+      </h3>
+      <span class="text-xs text-slate-500">{{ recent_resumes|length }} stored</span>
+    </div>
+
+    <div class="divide-y divide-slate-100">
+      {% for item in recent_resumes %}
+      <div class="py-3 flex items-center justify-between hover:bg-slate-50 px-2 rounded-lg transition-colors">
+        <div class="flex items-center gap-3 overflow-hidden">
+          <span class="text-xs uppercase font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+            {{ item.file_type }}
+          </span>
+          <div class="truncate">
+            <a href="/dashboard/{{ item.id }}" class="text-sm font-semibold text-slate-900 hover:text-emerald-600 transition-colors truncate block">
+              {{ item.filename }}
+            </a>
+            <span class="text-xs text-slate-400">{{ item.upload_timestamp }}</span>
+          </div>
+        </div>
+        <div class="flex items-center gap-3 shrink-0">
+          <span class="text-xs font-bold px-2.5 py-1 rounded-full {% if item.overall_score >= 80 %}bg-emerald-100 text-emerald-800{% elif item.overall_score >= 60 %}bg-amber-100 text-amber-800{% else %}bg-rose-100 text-rose-800{% endif %}">
+            Score: {{ item.overall_score }}/100
+          </span>
+          <a href="/dashboard/{{ item.id }}" class="text-xs font-semibold text-emerald-600 hover:text-emerald-700 underline">View</a>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/main.js"></script>
+{% endblock %}
