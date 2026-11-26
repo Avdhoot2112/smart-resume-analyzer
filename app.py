@@ -1,13 +1,21 @@
 """
 app.py - Main entry point for the Smart Resume Analyzer Flask backend.
-Configures server settings, initializes SQLite database, and exposes health and API endpoints.
-Note: Frontend UI is omitted in Task 1 per project requirements.
+Configures server settings, initializes SQLite database, and exposes upload and API endpoints.
+Module 1: File upload and text extraction with error handling.
 """
 
+from datetime import datetime
 import os
+import uuid
 from flask import Flask, jsonify, request
 from werkzeug.utils import secure_filename
 
+from analyzer import (
+    CorruptedFileError,
+    EmptyFileError,
+    UnsupportedFileFormatError,
+    analyzer,
+)
 from database import (
     DEFAULT_DB_PATH,
     get_all_resumes,
@@ -19,7 +27,16 @@ from database import (
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
 ALLOWED_EXTENSIONS = {"pdf", "docx"}
-MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16 MB
+MAX_CONTENT_LENGTH = 5 * 1024 * 1024  # 5 MB limit per project specification
+
+
+def _safe_remove(file_path: str) -> None:
+    """Safely delete a file from disk if it exists."""
+    try:
+        if file_path and os.path.exists(file_path):
+            os.remove(file_path)
+    except OSError:
+        pass
 
 
 def create_app(test_config=None) -> Flask:
@@ -60,10 +77,7 @@ def create_app(test_config=None) -> Flask:
 
     @app.route("/", methods=["GET"])
     def index():
-        """
-        Root endpoint - reports server and project status.
-        Frontend UI is planned for a subsequent task.
-        """
+        """Root endpoint - reports server and project status."""
         return jsonify(
             {
                 "project": "Smart Resume Analyzer with AI-Based Feedback",
@@ -71,8 +85,10 @@ def create_app(test_config=None) -> Flask:
                 "message": "Flask backend and SQLite database initialized successfully.",
                 "database": os.path.basename(app.config["DATABASE"]),
                 "allowed_extensions": sorted(list(ALLOWED_EXTENSIONS)),
+                "max_upload_size_mb": app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024),
                 "endpoints": {
                     "health": "/api/health",
+                    "upload": "POST /api/upload",
                     "list_resumes": "/api/resumes",
                     "resume_detail": "/api/resumes/<id>",
                 },
@@ -108,6 +124,143 @@ def create_app(test_config=None) -> Flask:
                 500,
             )
 
+    @app.route("/api/upload", methods=["POST"])
+    def upload_resume():
+        """
+        Upload and parse a resume file (.pdf or .docx).
+        1. Validates file presence, format, and size.
+        2. Saves locally to uploads/ with collision-resistant naming.
+        3. Extracts and normalizes text via ResumeAnalyzer.
+        4. In case of error (empty, corrupted), deletes uploaded file from disk.
+        5. Persists metadata and extracted text into SQLite database.
+        """
+        # 1. Validate file in request
+        if "file" not in request.files:
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "error": "No file part in the request. Please provide a file with key 'file'.",
+                    }
+                ),
+                400,
+            )
+
+        file = request.files["file"]
+
+        if not file or file.filename.strip() == "":
+            return (
+                jsonify(
+                    {"success": False, "error": "No file selected for upload."}
+                ),
+                400,
+            )
+
+        # 2. Validate extension
+        if not allowed_file(file.filename):
+            allowed_list = ", ".join(f".{ext}" for ext in sorted(ALLOWED_EXTENSIONS))
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "error": f"Unsupported file format. Only {allowed_list} files are accepted.",
+                    }
+                ),
+                400,
+            )
+
+        # 3. Secure filename with timestamp and unique prefix to prevent collisions
+        original_filename = secure_filename(file.filename)
+        file_ext = original_filename.rsplit(".", 1)[1].lower()
+        unique_prefix = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+        saved_filename = f"{unique_prefix}_{original_filename}"
+        saved_path = os.path.join(app.config["UPLOAD_FOLDER"], saved_filename)
+
+        try:
+            file.save(saved_path)
+        except Exception as e:
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "error": f"Failed to save uploaded file: {str(e)}",
+                    }
+                ),
+                500,
+            )
+
+        # 4. Extract and clean text with cleanup on failure
+        try:
+            extracted_text = analyzer.extract_and_clean_text(saved_path)
+        except UnsupportedFileFormatError as uf:
+            _safe_remove(saved_path)
+            return jsonify({"success": False, "error": str(uf)}), 400
+        except EmptyFileError as ef:
+            _safe_remove(saved_path)
+            return jsonify({"success": False, "error": str(ef)}), 422
+        except CorruptedFileError as cf:
+            _safe_remove(saved_path)
+            return jsonify({"success": False, "error": str(cf)}), 422
+        except Exception as e:
+            _safe_remove(saved_path)
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "error": f"Unexpected error during resume parsing: {str(e)}",
+                    }
+                ),
+                500,
+            )
+
+        # 5. Persist record in SQLite
+        try:
+            resume_id = save_resume_record(
+                filename=original_filename,
+                file_path=saved_path,
+                file_type=file_ext,
+                extracted_text=extracted_text,
+                db_path=app.config["DATABASE"],
+            )
+        except Exception as db_err:
+            _safe_remove(saved_path)
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "error": f"Database insertion failed: {str(db_err)}",
+                    }
+                ),
+                500,
+            )
+
+        # 6. Response payload
+        word_count = len(extracted_text.split())
+        preview_length = 300
+        preview = (
+            extracted_text[:preview_length] + "..."
+            if len(extracted_text) > preview_length
+            else extracted_text
+        )
+
+        return (
+            jsonify(
+                {
+                    "success": True,
+                    "message": "Resume uploaded and parsed successfully.",
+                    "resume_id": resume_id,
+                    "filename": original_filename,
+                    "stored_filename": saved_filename,
+                    "file_type": file_ext,
+                    "word_count": word_count,
+                    "character_count": len(extracted_text),
+                    "preview": preview,
+                    "status": "uploaded",
+                }
+            ),
+            201,
+        )
+
     @app.route("/api/resumes", methods=["GET"])
     def list_resumes():
         """List stored resume records."""
@@ -129,14 +282,18 @@ def create_app(test_config=None) -> Flask:
 
     @app.errorhandler(404)
     def not_found(error):
-        return jsonify({"error": "Resource not found"}), 404
+        return jsonify({"success": False, "error": "Resource not found"}), 404
 
     @app.errorhandler(413)
     def request_entity_too_large(error):
+        max_mb = app.config.get("MAX_CONTENT_LENGTH", MAX_CONTENT_LENGTH) // (
+            1024 * 1024
+        )
         return (
             jsonify(
                 {
-                    "error": f"File exceeds maximum allowed size ({MAX_CONTENT_LENGTH // (1024 * 1024)} MB)"
+                    "success": False,
+                    "error": f"File exceeds maximum allowed size of {max_mb} MB.",
                 }
             ),
             413,
@@ -144,7 +301,10 @@ def create_app(test_config=None) -> Flask:
 
     @app.errorhandler(500)
     def internal_error(error):
-        return jsonify({"error": "Internal server error"}), 500
+        return (
+            jsonify({"success": False, "error": "Internal server error"}),
+            500,
+        )
 
     return app
 
