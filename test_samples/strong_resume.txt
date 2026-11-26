@@ -1,0 +1,31 @@
+Aarav Mehta
+Bengaluru, India | +91 9876543210 | aarav.mehta@example.com
+LinkedIn: https://linkedin.com/in/aarav-mehta-dev | GitHub: https://github.com/aarav-mehta
+Professional Summary
+Results-oriented Full Stack Web Developer and Software Engineer with 2+ years of experience building scalable web architectures and RESTful microservices. Proficient in Python, Flask, Django, React, Node.js, and SQL, with a passion for clean code and high-performance system design.
+Technical Skills
+• Languages & Frameworks: Python, JavaScript, TypeScript, Flask, Django, React, Node.js, Express, HTML, CSS
+• Databases & Cloud: SQL, PostgreSQL, MongoDB, Docker, Git, Tailwind CSS, REST API
+• Concepts: Responsive Design, Microservices, CI/CD, Agile Methodology, Data Structures
+Professional Experience
+Full Stack Developer Intern | Nexus Tech Labs, Bengaluru
+June 2024 – Present
+• Engineered high-throughput REST APIs using Python Flask and SQL, serving over 15,000 daily active users.
+• Optimized complex database queries and indexing strategies, reducing API response latency by 38%.
+• Built dynamic, accessible UI dashboards using React, TypeScript, and Tailwind CSS, improving user retention by 22%.
+• Implemented automated CI/CD deployment pipelines using Docker and GitHub Actions, cutting release cycles by 50%.
+Software Development Intern | Infosys Technologies, Pune
+December 2023 – May 2024
+• Developed reusable frontend components with React and Node.js for an enterprise client portal.
+• Collaborated with QA teams to write unit and integration test suites, increasing code coverage to 91%.
+Key Projects
+• Smart Resume Analyzer: Developed an automated resume parsing web app using Python Flask, spaCy, and SQLite. Evaluated resumes against ATS keywords and provided actionable improvement feedback with interactive visual gauges.
+• E-Commerce Microservices Engine: Designed and deployed a distributed shopping platform using React, Express, MongoDB, and Docker. Handled asynchronous order processing and payment integrations.
+Education
+Bachelor of Technology (B.Tech) in Computer Science & Engineering
+Indian Institute of Technology (IIT) Bombay | 2020 – 2024
+Cumulative CGPA: 8.85 / 10.0 | Relevant Coursework: Data Structures, Database Systems, Web Architectures
+Certifications & Achievements
+• Meta Certified Frontend Developer Specialization (Coursera)
+• AWS Certified Solutions Architect – Associate
+• Winner, National Level Smart India Hackathon 2023 (1st place out of 120 teams)
