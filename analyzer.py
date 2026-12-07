@@ -1,20 +1,35 @@
 """
-analyzer.py - Rule-based AI/NLP Resume Analyzer Module.
+analyzer.py - Optimized Rule-Based & Offline-Trained NLP Resume Analyzer Module.
 Modules:
 - Module 1: File Upload & Text Extraction (PDF/DOCX)
-- Module 2: Information & Section Extraction (spaCy / NLTK)
+- Module 2: Information & Section Extraction (spaCy EntityRuler / NLTK)
 - Module 3: 100-Point Resume Quality Scorer (Weighted Fresher-Balanced Rubric)
-- Module 4: ATS Keyword Checker (4 Roles) & Smart Feedback System
+- Module 4: ATS Keyword Checker (4 Expanded Roles) & Trained ML Role/Impact Scoring
 
-NOTE: Strictly rule-based NLP; NO Deep Learning, NO LLMs, NO external paid APIs.
+NOTE: Strictly offline rule-based + lightweight classical NLP; NO Deep Learning,
+NO LLMs, NO external paid APIs.
 """
 
-from datetime import datetime
+import math
 import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 import unicodedata
 import zipfile
+
+from keywords_taxonomy import (
+    ACTION_VERB_LEMMAS,
+    ACTION_VERBS,
+    SKILL_ALIASES,
+    TARGET_ROLES,
+    categorize_skills,
+)
+from nlp_model import (
+    DEFAULT_MODEL_PATH,
+    FastSkillExtractor,
+    TrainedResumeModel,
+    build_spacy_ruler_pipeline,
+)
 
 # ---------------------------------------------------------------------------
 # Exceptions
@@ -24,25 +39,17 @@ import zipfile
 class ParsingError(Exception):
     """Base exception for parsing errors."""
 
-    pass
-
 
 class UnsupportedFileFormatError(ParsingError):
     """Raised when the uploaded file extension is not supported."""
-
-    pass
 
 
 class EmptyFileError(ParsingError):
     """Raised when the file has 0 bytes or contains no readable text."""
 
-    pass
-
 
 class CorruptedFileError(ParsingError):
     """Raised when the file structure is corrupt, invalid, or unreadable."""
-
-    pass
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +68,59 @@ DEFAULT_STOPWORDS = {
     "then", "there", "these", "they", "this", "those", "through", "to", "too", "under", "until",
     "up", "very", "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom",
     "why", "with", "would", "you", "your", "yours", "yourself", "yourselves",
+}
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,7}\b")
+_PHONE_PATTERNS = [
+    re.compile(r"(?:\+91|91|0)?[ -]?[6-9]\d{4}[ -]?\d{5}\b"),
+    re.compile(r"\b[6-9]\d{9}\b"),
+    re.compile(r"\+?\d{1,3}[-.\s]?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}\b"),
+    re.compile(r"\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}\b"),
+]
+_LINKEDIN_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?linkedin\.com/in/([A-Za-z0-9_-]+)", re.IGNORECASE
+)
+_GITHUB_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_-]+)", re.IGNORECASE
+)
+_METRIC_RE = re.compile(
+    r"(?:"
+    r"\b\d+(?:\.\d+)?%(?:\s+(?:increase|reduction|growth|improvement|accuracy|coverage|uptime|faster|less|more))?"
+    r"|(?:[$₹€£]\s?\d[\d,]*(?:\.\d+)?[kKmMbB]?)"
+    r"|\b\d+(?:\.\d+)?[xX]\b"
+    r"|\b\d[\d,]*(?:\.\d+)?[kKmM]\+?"
+    r"|\b\d[\d,]*(?:\.\d+)?\+\s*(?:[A-Za-z]+)?"
+    r"|\b\d[\d,]*(?:\.\d+)?\s*(?:users|clients|customers|requests|queries|ms|milliseconds|seconds|minutes|hours|days|projects|teams|stores|models|pods|nodes|accounts|leads|records|invoices|fps|tickets|bugs|endpoints|tests|rps)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Section header patterns anchored cleanly so normal prose lines don't split sections
+_SECTION_HEADER_PATTERNS: Dict[str, re.Pattern] = {
+    "summary": re.compile(
+        r"^(?:professional\s+summary|career\s+summary|executive\s+summary|summary|profile|objective|about\s+me)$",
+        re.IGNORECASE,
+    ),
+    "education": re.compile(
+        r"^(?:education(?:al)?(?:\s+background|\s+qualifications?)?|academics?(?:\s+background|\s+qualifications?)?|qualifications?|degrees?)$",
+        re.IGNORECASE,
+    ),
+    "experience": re.compile(
+        r"^(?:(?:work|professional|industry|relevant)\s+experience|experience|employment(?:\s+history)?|internships?(?:\s+experience)?|work\s+history|career\s+history)$",
+        re.IGNORECASE,
+    ),
+    "skills": re.compile(
+        r"^(?:technical\s+skills|core\s+skills|key\s+skills|skills(?:\s*&\s*(?:tools|technologies|competencies))?|technologies|core\s+competencies|tools\s*(?:&|and)\s*technologies|tech\s+stack)$",
+        re.IGNORECASE,
+    ),
+    "projects": re.compile(
+        r"^(?:(?:key|academic|personal|selected|notable|major|technical)\s+projects|projects(?:\s+undertaken)?)$",
+        re.IGNORECASE,
+    ),
+    "certifications": re.compile(
+        r"^(?:certifications?(?:\s*(?:&|and)\s*(?:achievements?|awards?|courses?|licenses?))?|courses?(?:\s*(?:&|and)\s*certifications?)?|licenses?(?:\s*(?:&|and)\s*certifications?)?|achievements?(?:\s*(?:&|and)\s*awards?)?|honors?(?:\s*(?:&|and)\s*awards?)?|awards?|publications?)$",
+        re.IGNORECASE,
+    ),
 }
 
 
@@ -83,90 +143,6 @@ def tokenize_text(text: str) -> List[str]:
     except Exception:
         return re.findall(r"\b[A-Za-z0-9+#.-]+\b", text)
 
-
-# ---------------------------------------------------------------------------
-# Target Roles & Industry Skill Taxonomy
-# ---------------------------------------------------------------------------
-
-TARGET_ROLES: Dict[str, List[str]] = {
-    "Data Analyst": [
-        "SQL", "Python", "R", "Tableau", "Power BI", "Excel", "Statistics",
-        "Data Visualization", "Pandas", "NumPy", "Data Cleaning", "ETL",
-        "Business Intelligence", "Dashboard", "A/B Testing"
-    ],
-    "Web Developer": [
-        "HTML", "CSS", "JavaScript", "TypeScript", "React", "Node.js", "Express",
-        "Python", "Flask", "Django", "REST API", "Git", "Tailwind CSS", "SQL",
-        "MongoDB", "Responsive Design"
-    ],
-    "AI Engineer": [
-        "Python", "Machine Learning", "NLP", "spaCy", "NLTK", "TensorFlow",
-        "PyTorch", "Scikit-Learn", "Computer Vision", "Deep Learning",
-        "Data Preprocessing", "Model Evaluation", "Pandas", "NumPy",
-        "Feature Engineering"
-    ],
-    "Cloud Engineer": [
-        "AWS", "Azure", "GCP", "Docker", "Kubernetes", "Terraform", "CI/CD",
-        "Linux", "Networking", "Cloud Security", "Serverless", "Python", "Bash",
-        "Monitoring", "IaC"
-    ],
-}
-
-# Skill alias normalization mapping (e.g., variations to canonical skill name)
-SKILL_ALIASES: Dict[str, str] = {
-    "react.js": "React",
-    "reactjs": "React",
-    "powerbi": "Power BI",
-    "power-bi": "Power BI",
-    "mysql": "SQL",
-    "postgresql": "SQL",
-    "sqlite": "SQL",
-    "sqlite3": "SQL",
-    "postgres": "SQL",
-    "node": "Node.js",
-    "nodejs": "Node.js",
-    "node.js": "Node.js",
-    "k8s": "Kubernetes",
-    "tf": "TensorFlow",
-    "sklearn": "Scikit-Learn",
-    "scikit-learn": "Scikit-Learn",
-    "vue": "Vue",
-    "vue.js": "Vue",
-    "vuejs": "Vue",
-    "ms excel": "Excel",
-    "microsoft excel": "Excel",
-    "google cloud platform": "GCP",
-    "google cloud": "GCP",
-    "amazon web services": "AWS",
-    "azure cloud": "Azure",
-    "microsoft azure": "Azure",
-    "restful api": "REST API",
-    "rest api": "REST API",
-    "rest apis": "REST API",
-    "machine learning": "Machine Learning",
-    "deep learning": "Deep Learning",
-    "computer vision": "Computer Vision",
-    "natural language processing": "NLP",
-    "tailwind": "Tailwind CSS",
-    "tailwindcss": "Tailwind CSS",
-    "data preprocessing": "Data Preprocessing",
-    "model evaluation": "Model Evaluation",
-    "feature engineering": "Feature Engineering",
-    "business intelligence": "Business Intelligence",
-    "data visualization": "Data Visualization",
-    "data cleaning": "Data Cleaning",
-    "responsive design": "Responsive Design",
-    "cloud security": "Cloud Security",
-}
-
-# Common technical and professional action verbs
-ACTION_VERBS: Set[str] = {
-    "developed", "built", "designed", "implemented", "engineered", "managed",
-    "led", "created", "optimized", "automated", "analyzed", "deployed",
-    "spearheaded", "collaborated", "resolved", "enhanced", "increased",
-    "reduced", "delivered", "maintained", "orchestrated", "architected",
-    "executed", "integrated", "produced", "streamlined", "configured",
-}
 
 # ---------------------------------------------------------------------------
 # Text Extraction & Cleaning
@@ -208,28 +184,25 @@ def clean_extracted_text(raw_text: str) -> str:
 
 
 class ResumeAnalyzer:
-    """Lightweight rule-based NLP analyzer for resume parsing and ATS scoring."""
+    """Optimized rule-based & offline-trained NLP analyzer for resume parsing and ATS scoring."""
 
     SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
 
-    def __init__(self, spacy_model: str = "en_core_web_sm"):
+    def __init__(
+        self,
+        spacy_model: str = "en_core_web_sm",
+        model_path: str = DEFAULT_MODEL_PATH,
+    ):
         self.spacy_model_name = spacy_model
+        self.model_path = model_path
         self._nlp = None
+        self._skill_extractor = FastSkillExtractor()
+        self._trained_model = TrainedResumeModel.from_file(model_path)
 
     def load_nlp(self):
-        """Lazy loader for spaCy pipeline. Falls back to spacy.blank('en')."""
+        """Lazy loader for spaCy pipeline enriched with EntityRuler skill patterns."""
         if self._nlp is None:
-            try:
-                import spacy
-
-                self._nlp = spacy.load(self.spacy_model_name)
-            except Exception:
-                try:
-                    import spacy
-
-                    self._nlp = spacy.blank("en")
-                except Exception:
-                    self._nlp = None
+            self._nlp = build_spacy_ruler_pipeline(self.spacy_model_name)
         return self._nlp
 
     # -----------------------------------------------------------------------
@@ -307,7 +280,9 @@ class ResumeAnalyzer:
         except PackageNotFoundError as pe:
             raise CorruptedFileError(f"Corrupted or invalid DOCX document: {pe}") from pe
         except zipfile.BadZipFile as bz:
-            raise CorruptedFileError(f"Invalid DOCX file format (not a valid zip package): {bz}") from bz
+            raise CorruptedFileError(
+                f"Invalid DOCX file format (not a valid zip package): {bz}"
+            ) from bz
         except Exception as e:
             raise CorruptedFileError(f"Error opening DOCX file: {e}") from e
 
@@ -379,47 +354,39 @@ class ResumeAnalyzer:
         }
 
         # 1. Email Regex
-        email_match = re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,7}\b", text)
+        email_match = _EMAIL_RE.search(text)
         if email_match:
             contact["email"] = email_match.group(0).lower()
 
         # 2. Phone Regex (Indian +91, 10-digit, and international formats)
-        phone_patterns = [
-            r"(?:\+91|91|0)?[ -]?[6-9]\d{4}[ -]?\d{5}\b",      # Indian 10-digit mobile
-            r"\b[6-9]\d{9}\b",                                    # 10-digit starting with 6-9
-            r"\+?\d{1,3}[-.\s]?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}\b",
-            r"\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}\b",
-        ]
-        for pattern in phone_patterns:
-            phone_match = re.search(pattern, text)
+        for pattern in _PHONE_PATTERNS:
+            phone_match = pattern.search(text)
             if phone_match:
                 candidate_phone = phone_match.group(0).strip()
-                # Ensure it has at least 10 digits
                 digits = re.sub(r"\D", "", candidate_phone)
                 if 10 <= len(digits) <= 13:
                     contact["phone"] = candidate_phone
                     break
 
         # 3. LinkedIn Profile
-        linkedin_match = re.search(r"(?:https?://)?(?:www\.)?linkedin\.com/in/([A-Za-z0-9_-]+)", text, re.IGNORECASE)
+        linkedin_match = _LINKEDIN_RE.search(text)
         if linkedin_match:
             contact["linkedin"] = f"https://linkedin.com/in/{linkedin_match.group(1)}"
 
         # 4. GitHub Profile
-        github_match = re.search(r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_-]+)", text, re.IGNORECASE)
+        github_match = _GITHUB_RE.search(text)
         if github_match:
             username = github_match.group(1)
-            # Exclude common non-profile endpoints
-            if username.lower() not in {"features", "pricing", "explore"}:
+            if username.lower() not in {"features", "pricing", "explore", "topics", "orgs"}:
                 contact["github"] = f"https://github.com/{username}"
 
-        # 5. Candidate Name Extraction via spaCy or heuristic
+        # 5. Candidate Name Extraction
         contact["name"] = self._extract_candidate_name(text)
 
         return contact
 
     def _extract_candidate_name(self, text: str) -> Optional[str]:
-        """Extract candidate name from header using spaCy PERSON entity or line heuristic."""
+        """Extract candidate name from header using spaCy PERSON entity or refined line heuristic."""
         nlp = self.load_nlp()
         lines = [line.strip() for line in text.split("\n") if line.strip()]
         if not lines:
@@ -433,53 +400,52 @@ class ResumeAnalyzer:
                 doc = nlp(header_text)
                 for ent in doc.ents:
                     if ent.label_ == "PERSON" and len(ent.text.split()) in (2, 3):
-                        # Filter out numbers, emails, or symbols
                         if not re.search(r"[@0-9]", ent.text):
                             return ent.text.strip()
             except Exception:
                 pass
 
-        # Heuristic fallback: First non-empty line that looks like a name (2-3 title-cased words)
+        # Heuristic fallback: check first 3 lines, stripping role dividers ("Alice - Engineer" / "Alice | Email")
         for line in lines[:3]:
-            # Ignore lines containing email, URL, phone, or section names
-            if re.search(r"[@/|:\\]|\b(?:resume|curriculum|vitae|email|phone)\b", line, re.IGNORECASE):
+            if re.search(r"[@/\\]|\b(?:resume|curriculum|vitae|email|phone|summary|skills|education|experience)\b", line, re.IGNORECASE):
                 continue
-            words = line.split()
+
+            # Split on common header separators like " | " or " - " or " – "
+            candidate_part = re.split(r"\s*[|–—]\s*|\s+-\s+", line)[0].strip()
+            words = candidate_part.split()
             if 1 <= len(words) <= 4:
-                # Check that words are alphabetical and title-cased or uppercase
-                if all(w.isalpha() for w in words):
-                    return line
+                # Allow alphabetic words, hyphenated names, or initials like "A."
+                if all(re.match(r"^[A-Za-z][A-Za-z.\-']*$", w) for w in words):
+                    return candidate_part
 
         return lines[0][:40]
 
     def extract_sections(self, text: str) -> Dict[str, str]:
         """
-        Segment the resume into key functional sections using regex header anchors.
-        Returns a dictionary mapping section keys to their text content.
+        Segment the resume into key functional sections using clean header anchors.
+        Prevents prose bullets containing words like 'experience' from falsely splitting sections.
         """
-        section_headers = {
-            "education": r"\b(?:education|academic(?:s| background)?|qualifications?|degrees?)\b",
-            "experience": r"\b(?:work experience|experience|employment(?: history)?|internships?|professional experience|work history)\b",
-            "skills": r"\b(?:technical skills|skills|technologies|core competencies|tools & technologies|tech stack)\b",
-            "projects": r"\b(?:projects|academic projects|personal projects|key projects)\b",
-            "certifications": r"\b(?:certifications?|courses?|licenses?|achievements?|honors?|awards?)\b",
-        }
-
-        # Find line-start or isolated header boundaries
         lines = text.split("\n")
         header_indices: List[Tuple[int, str]] = []
 
         for idx, line in enumerate(lines):
-            line_clean = line.strip().lower()
-            # If line is short and looks like a header (under 50 chars)
-            if 2 <= len(line_clean) <= 50:
-                for sec_key, pattern in section_headers.items():
-                    if re.search(pattern, line_clean):
-                        header_indices.append((idx, sec_key))
-                        break
+            raw = line.strip()
+            if not (2 <= len(raw) <= 60):
+                continue
+
+            # Normalize decorative symbols/colons around header titles (e.g. "## TECHNICAL SKILLS:")
+            normalized = re.sub(r"^[\s•\-*#_=|>]+|[\s:.\-–—_=|]+$", "", raw).strip()
+            if not normalized or len(normalized) > 50:
+                continue
+
+            for sec_key, pattern in _SECTION_HEADER_PATTERNS.items():
+                if pattern.match(normalized):
+                    header_indices.append((idx, sec_key))
+                    break
 
         sections: Dict[str, str] = {
             "contact_info": "",
+            "summary": "",
             "education": "",
             "experience": "",
             "skills": "",
@@ -488,21 +454,24 @@ class ResumeAnalyzer:
         }
 
         if not header_indices:
-            # Fallback: couldn't identify discrete headers, scan entire document for section presence
-            for sec_key, pattern in section_headers.items():
-                if re.search(pattern, text, re.IGNORECASE):
+            fallback_patterns = {
+                "education": r"\b(?:education|academic(?:s| background)?|qualifications?|degrees?)\b",
+                "experience": r"\b(?:work experience|experience|employment(?: history)?|internships?|professional experience)\b",
+                "skills": r"\b(?:technical skills|skills|technologies|core competencies|tech stack)\b",
+                "projects": r"\b(?:projects|academic projects|personal projects|key projects)\b",
+                "certifications": r"\b(?:certifications?|courses?|licenses?|achievements?|honors?|awards?)\b",
+            }
+            for sec_key, pat in fallback_patterns.items():
+                if re.search(pat, text, re.IGNORECASE):
                     sections[sec_key] = text
             sections["contact_info"] = text[:300]
             return sections
 
-        # Sort indices
         header_indices.sort(key=lambda x: x[0])
 
-        # Pre-header text belongs to contact/header
         first_header_idx = header_indices[0][0]
         sections["contact_info"] = "\n".join(lines[:first_header_idx]).strip()
 
-        # Extract blocks between headers
         for i, (start_idx, sec_key) in enumerate(header_indices):
             end_idx = header_indices[i + 1][0] if (i + 1 < len(header_indices)) else len(lines)
             content = "\n".join(lines[start_idx + 1 : end_idx]).strip()
@@ -511,52 +480,43 @@ class ResumeAnalyzer:
         return sections
 
     # -----------------------------------------------------------------------
-    # Module 2 & 4: Skill Matching & Alias Resolution
+    # Module 2 & 4: High-Speed Skill Matching & Impact Extraction
     # -----------------------------------------------------------------------
+
+    def extract_skills_with_details(
+        self, text: str
+    ) -> Tuple[List[str], Dict[str, Set[str]], List[str]]:
+        """
+        Single-pass extraction returning:
+        (canonical_skills, canonical_to_surface_forms, soft_skills)
+        """
+        return self._skill_extractor.extract(text)
 
     def extract_skills_from_text(self, text: str) -> List[str]:
         """
         Extract skills matching predefined industry skills and aliases with strict word boundaries.
-        Prevents false-positive substring matches (e.g., 'R' or 'C' in other words).
+        Prevents false-positive substring matches (e.g., 'R', 'C', 'Go', 'Git' in other words).
         """
-        text_lower = text.lower()
-        found_skills: Set[str] = set()
+        skills, _, _ = self._skill_extractor.extract(text)
+        return skills
 
-        # 1. Collect all known target skills
-        all_skills: Set[str] = set()
-        for skills in TARGET_ROLES.values():
-            all_skills.update(skills)
-
-        # 2. Check for canonical skills with strict word boundaries
-        for skill in all_skills:
-            pattern = re.escape(skill)
-            # Special regex handling for skills containing symbols like C++, C#, .NET
-            if "+" in skill or "#" in skill:
-                regex = rf"(?:\b|(?<=\s)){pattern}(?:\b|(?=\s)|$)"
-            elif skill.startswith("."):
-                regex = rf"(?:\b|(?<=\s)){pattern}\b"
-            else:
-                regex = rf"\b{pattern}\b"
-
-            if re.search(regex, text, re.IGNORECASE):
-                found_skills.add(skill)
-
-        # 3. Check for aliases
-        for alias, canonical in SKILL_ALIASES.items():
-            pattern = re.escape(alias)
-            if alias in text_lower:
-                regex = rf"\b{pattern}\b"
-                if re.search(regex, text_lower):
-                    found_skills.add(canonical)
-
-        return sorted(list(found_skills))
+    def extract_impact_signals(self, text: str) -> Dict[str, List[str]]:
+        """Extract normalized action verb lemmas and quantified impact metrics from text."""
+        tokens = re.findall(r"[a-z]+(?:-[a-z]+)?", text.lower())
+        verb_lemmas = sorted({ACTION_VERB_LEMMAS[t] for t in tokens if t in ACTION_VERB_LEMMAS})
+        metrics = [m.group(0).strip() for m in _METRIC_RE.finditer(text)]
+        return {"action_verbs": verb_lemmas, "metrics": metrics}
 
     # -----------------------------------------------------------------------
     # Module 3: 100-Point Resume Quality Scorer
     # -----------------------------------------------------------------------
 
     def calculate_resume_score(
-        self, text: str, sections: Dict[str, str], contact: Dict[str, Any]
+        self,
+        text: str,
+        sections: Dict[str, str],
+        contact: Dict[str, Any],
+        detected_skills: Optional[List[str]] = None,
     ) -> Tuple[float, Dict[str, float], List[str]]:
         """
         Calculate transparent 100-point Resume Quality Score.
@@ -568,7 +528,7 @@ class ResumeAnalyzer:
         - Projects: 15 pts (Present: 10, Tools/details: 5)
         - Certifications / Achievements: 5 pts (Present: 5)
         - Formatting & Length: 10 pts (Optimal 150-800 words: 10)
-        Total = 15 + 15 + 20 + 20 + 15 + 5 + 10 = 100 pts.
+        Total = 100 pts.
         """
         section_scores: Dict[str, float] = {}
         rule_feedback: List[str] = []
@@ -588,123 +548,164 @@ class ResumeAnalyzer:
         if contact.get("linkedin") or contact.get("github"):
             c_score += 5.0
         else:
-            rule_feedback.append("Include links to your LinkedIn profile and GitHub portfolio to boost recruiter confidence.")
+            rule_feedback.append(
+                "Include links to your LinkedIn profile and GitHub portfolio to boost recruiter confidence."
+            )
 
         section_scores["contact_info"] = min(c_score, 15.0)
 
         # 2. Education Section (15 pts max)
         edu_score = 0.0
         edu_text = sections.get("education", "")
-        # Also check whole text if education section wasn't isolated
         target_edu_text = edu_text or text
-        degree_pattern = r"\b(?:b\.?tech|b\.?e\.?|bca|mca|m\.?tech|b\.?sc|m\.?sc|bachelor|master|degree|diploma|engineering|computer science|cgpa|gpa|\d{1,2}(?:\.\d{1,2})?%)\b"
+        degree_pattern = (
+            r"\b(?:b\.?tech|b\.?e\.?|bca|mca|m\.?tech|b\.?sc|m\.?sc|m\.?s\.?|bachelor|"
+            r"master|degree|diploma|engineering|computer science|cgpa|gpa|\d{1,2}(?:\.\d{1,2})?%)\b"
+        )
 
         if edu_text or re.search(r"\b(?:education|b\.?tech|bca|b\.?e\.?|degree)\b", text, re.IGNORECASE):
             edu_score += 10.0
             if re.search(degree_pattern, target_edu_text, re.IGNORECASE):
                 edu_score += 5.0
             else:
-                rule_feedback.append("Explicitly state your degree (e.g., B.Tech, BCA, B.E.) and CGPA or percentage in the Education section.")
+                rule_feedback.append(
+                    "Explicitly state your degree (e.g., B.Tech, BCA, B.E.) and CGPA or percentage in the Education section."
+                )
         else:
-            rule_feedback.append("Add an Education section detailing your degree, institution, and graduation year.")
+            rule_feedback.append(
+                "Add an Education section detailing your degree, institution, and graduation year."
+            )
 
         section_scores["education"] = min(edu_score, 15.0)
 
         # 3. Experience & Internships (20 pts max)
         exp_score = 0.0
         exp_text = sections.get("experience", "")
-        has_exp_section = bool(exp_text) or bool(re.search(r"\b(?:experience|internship|employment)\b", text, re.IGNORECASE))
+        has_exp_section = bool(exp_text) or bool(
+            re.search(r"\b(?:experience|internship|employment)\b", text, re.IGNORECASE)
+        )
 
         if has_exp_section:
             exp_score += 10.0
             scan_text = exp_text or text
+            impact = self.extract_impact_signals(scan_text)
 
-            # Check action verbs
-            tokens = [t.lower() for t in tokenize_text(scan_text)]
-            used_verbs = set(tokens).intersection(ACTION_VERBS)
-            if len(used_verbs) >= 2:
+            if len(impact["action_verbs"]) >= 2:
                 exp_score += 5.0
             else:
-                rule_feedback.append("Begin bullet points in your experience/internship section with strong action verbs (e.g., 'Engineered', 'Optimized', 'Deployed').")
+                rule_feedback.append(
+                    "Begin bullet points in your experience/internship section with strong action verbs (e.g., 'Engineered', 'Optimized', 'Deployed')."
+                )
 
-            # Check quantified metrics (e.g., numbers, percentages, currency, metrics)
-            metric_match = re.search(r"\b(?:\d+%(?:\s+increase|\s+reduction|\s+growth)?|\$\d+|\d+\+?\s*(?:users|clients|projects|queries|requests|ms|seconds|hours))\b", scan_text, re.IGNORECASE)
-            if metric_match or re.search(r"\b\d{2,}\b", scan_text):
+            if impact["metrics"]:
                 exp_score += 5.0
             else:
-                rule_feedback.append("Quantify your achievements with measurable results (e.g., 'improved performance by 25%', 'handled 500+ requests').")
+                rule_feedback.append(
+                    "Quantify your achievements with measurable results (e.g., 'improved performance by 25%', 'handled 500+ requests')."
+                )
         else:
-            rule_feedback.append("Add an Experience or Internship section. Freshers and college students can highlight academic internships or relevant freelance projects.")
+            rule_feedback.append(
+                "Add an Experience or Internship section. Freshers and college students can highlight academic internships or relevant freelance projects."
+            )
 
         section_scores["experience"] = min(exp_score, 20.0)
 
         # 4. Skills Section (20 pts max)
         skills_score = 0.0
-        detected_skills = self.extract_skills_from_text(text)
-        has_skills_section = bool(sections.get("skills")) or bool(re.search(r"\b(?:skills|technologies)\b", text, re.IGNORECASE))
+        if detected_skills is None:
+            detected_skills = self.extract_skills_from_text(text)
+
+        has_skills_section = bool(sections.get("skills")) or bool(
+            re.search(r"\b(?:skills|technologies|tech stack)\b", text, re.IGNORECASE)
+        )
 
         if has_skills_section:
             skills_score += 10.0
         else:
-            rule_feedback.append("Create a dedicated Skills section to help ATS scanners quickly parse your technical competencies.")
+            rule_feedback.append(
+                "Create a dedicated Skills section to help ATS scanners quickly parse your technical competencies."
+            )
 
-        # Scaled skill points: +5 for >= 5 skills, +5 more for >= 10 skills
         if len(detected_skills) >= 10:
             skills_score += 10.0
         elif len(detected_skills) >= 5:
             skills_score += 5.0
         elif has_skills_section:
-            rule_feedback.append("List at least 5-10 core technical tools and technologies in your Skills section.")
+            rule_feedback.append(
+                "List at least 5-10 core technical tools and technologies in your Skills section."
+            )
 
         section_scores["skills"] = min(skills_score, 20.0)
 
         # 5. Projects Section (15 pts max)
         proj_score = 0.0
         proj_text = sections.get("projects", "")
-        has_proj_section = bool(proj_text) or bool(re.search(r"\b(?:projects|academic projects)\b", text, re.IGNORECASE))
+        has_proj_section = bool(proj_text) or bool(
+            re.search(r"\b(?:projects|academic projects)\b", text, re.IGNORECASE)
+        )
 
         if has_proj_section:
             proj_score += 10.0
             scan_proj = proj_text or text
-            if len(detected_skills) >= 2 or re.search(r"\b(?:using|technologies|built with|stack|python|flask|sql|react)\b", scan_proj, re.IGNORECASE):
+            if len(detected_skills) >= 2 or re.search(
+                r"\b(?:using|technologies|built with|stack|python|flask|sql|react)\b",
+                scan_proj,
+                re.IGNORECASE,
+            ):
                 proj_score += 5.0
             else:
-                rule_feedback.append("Mention the specific technologies, tools, and libraries used in each project description.")
+                rule_feedback.append(
+                    "Mention the specific technologies, tools, and libraries used in each project description."
+                )
         else:
-            rule_feedback.append("Add a Projects section featuring 2-3 substantial technical projects to demonstrate hands-on problem solving.")
+            rule_feedback.append(
+                "Add a Projects section featuring 2-3 substantial technical projects to demonstrate hands-on problem solving."
+            )
 
         section_scores["projects"] = min(proj_score, 15.0)
 
         # 6. Certifications & Achievements (5 pts max)
         cert_score = 0.0
         cert_text = sections.get("certifications", "")
-        has_cert = bool(cert_text) or bool(re.search(r"\b(?:certified|certification|licensed|coursework|coursera|udemy|hackathon|nptel)\b", text, re.IGNORECASE))
+        has_cert = bool(cert_text) or bool(
+            re.search(
+                r"\b(?:certified|certification|licensed|coursework|coursera|udemy|hackathon|nptel)\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
 
         if has_cert:
             cert_score = 5.0
         else:
-            rule_feedback.append("Include certifications, online courses (Coursera, Udemy, NPTEL), or academic achievements to strengthen your profile.")
+            rule_feedback.append(
+                "Include certifications, online courses (Coursera, Udemy, NPTEL), or academic achievements to strengthen your profile."
+            )
 
         section_scores["certifications"] = min(cert_score, 5.0)
 
         # 7. Formatting & Length (10 pts max)
         word_count = len(text.split())
-        fmt_score = 0.0
         if 150 <= word_count <= 800:
             fmt_score = 10.0
         elif 100 <= word_count < 150:
             fmt_score = 6.0
-            rule_feedback.append("Your resume is brief (under 150 words). Expand your bullet points to provide adequate depth.")
+            rule_feedback.append(
+                "Your resume is brief (under 150 words). Expand your bullet points to provide adequate depth."
+            )
         elif word_count > 800:
             fmt_score = 6.0
-            rule_feedback.append("Your resume is quite lengthy (over 800 words). Condense descriptions to fit the standard 1-2 page guideline.")
+            rule_feedback.append(
+                "Your resume is quite lengthy (over 800 words). Condense descriptions to fit the standard 1-2 page guideline."
+            )
         else:
             fmt_score = 2.0
-            rule_feedback.append("Your resume contains very little text (< 100 words). Expand details regarding education, skills, and projects.")
+            rule_feedback.append(
+                "Your resume contains very little text (< 100 words). Expand details regarding education, skills, and projects."
+            )
 
         section_scores["formatting"] = min(fmt_score, 10.0)
 
-        # Final Overall Score (Strictly 100-pt cap)
         overall = sum(section_scores.values())
         overall_capped = min(max(round(overall, 1), 0.0), 100.0)
 
@@ -715,32 +716,50 @@ class ResumeAnalyzer:
     # -----------------------------------------------------------------------
 
     def check_ats_compatibility(
-        self, text: str, target_role: str
+        self,
+        text: str,
+        target_role: str,
+        detected_skills: Optional[List[str]] = None,
+        surface_map: Optional[Dict[str, Set[str]]] = None,
     ) -> Dict[str, Any]:
         """
         Compare resume keywords against a selected target role.
-        Calculates ATS compatibility score (%) and identifies matched & missing skills.
+        Prioritizes missing skills by trained role-discriminative IDF importance.
         """
         if target_role not in TARGET_ROLES:
             valid_roles = list(TARGET_ROLES.keys())
-            raise ValueError(f"Invalid target role '{target_role}'. Supported roles: {valid_roles}")
+            raise ValueError(
+                f"Invalid target role '{target_role}'. Supported roles: {valid_roles}"
+            )
 
         required_skills = TARGET_ROLES[target_role]
-        detected_skills = set(self.extract_skills_from_text(text))
+        if detected_skills is None or surface_map is None:
+            detected_list, surface_map, _ = self.extract_skills_with_details(text)
+            detected_set = set(detected_list)
+        else:
+            detected_set = set(detected_skills)
 
-        matched_skills = [skill for skill in required_skills if skill in detected_skills]
-        missing_skills = [skill for skill in required_skills if skill not in detected_skills]
+        matched_skills = [skill for skill in required_skills if skill in detected_set]
+        raw_missing = [skill for skill in required_skills if skill not in detected_set]
+        missing_skills = self._trained_model.rank_missing_skills(target_role, raw_missing)
+
+        # Collect exact surface forms (e.g., "PostgreSQL", "ReactJS") for text highlighting
+        matched_surface_terms: Set[str] = set()
+        for skill in matched_skills:
+            matched_surface_terms.add(skill)
+            matched_surface_terms.update(surface_map.get(skill, set()))
 
         total_req = len(required_skills)
-        compat_score = round((len(matched_skills) / total_req) * 100, 1) if total_req > 0 else 0.0
+        compat_score = (
+            round((len(matched_skills) / total_req) * 100, 1) if total_req > 0 else 0.0
+        )
 
-        # Construct role-specific actionable feedback
         role_feedback: List[str] = []
         if missing_skills:
             top_missing = missing_skills[:5]
             missing_str = ", ".join(top_missing)
             role_feedback.append(
-                f"To boost your ATS compatibility for '{target_role}', consider adding these critical skills: {missing_str}."
+                f"To boost your ATS compatibility for '{target_role}', consider adding these high-impact skills: {missing_str}."
             )
         else:
             role_feedback.append(
@@ -752,16 +771,30 @@ class ResumeAnalyzer:
             "ats_compatibility_score": compat_score,
             "matched_skills": matched_skills,
             "missing_skills": missing_skills,
+            "matched_surface_terms": sorted(matched_surface_terms),
             "matched_count": len(matched_skills),
             "total_role_skills": total_req,
             "role_feedback": role_feedback,
         }
 
-    def check_all_roles_compatibility(self, text: str) -> Dict[str, Dict[str, Any]]:
-        """Evaluate resume keywords against all 4 predefined roles simultaneously."""
+    def check_all_roles_compatibility(
+        self,
+        text: str,
+        detected_skills: Optional[List[str]] = None,
+        surface_map: Optional[Dict[str, Set[str]]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Evaluate resume keywords against all 4 predefined roles in a single pass."""
+        if detected_skills is None or surface_map is None:
+            detected_skills, surface_map, _ = self.extract_skills_with_details(text)
+
         results: Dict[str, Dict[str, Any]] = {}
         for role in TARGET_ROLES.keys():
-            results[role] = self.check_ats_compatibility(text, role)
+            results[role] = self.check_ats_compatibility(
+                text,
+                role,
+                detected_skills=detected_skills,
+                surface_map=surface_map,
+            )
         return results
 
     # -----------------------------------------------------------------------
@@ -772,16 +805,15 @@ class ResumeAnalyzer:
         self, file_path_or_text: str, target_role: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Complete end-to-end analysis pipeline:
+        Complete end-to-end optimized analysis pipeline:
         1. Extract & clean text if file path provided, else use provided text.
         2. Extract contact information (name, email, phone, links).
-        3. Segment sections (education, experience, skills, projects, certifications).
-        4. Extract recognized skills with word boundary precision and aliases.
-        5. Calculate 100-point Resume Quality Score with section breakdown.
-        6. Compute ATS keyword match for target role (or all 4 roles).
+        3. Segment sections cleanly.
+        4. Single-pass extraction of 185+ technical skills, 245+ aliases, and soft skills.
+        5. Calculate 100-point Resume Quality Score + trained Ridge ML readiness assessment.
+        6. Compute ATS keyword match across all 4 roles + trained TF-IDF/NB role fit prediction.
         7. Generate prioritized smart feedback suggestions.
         """
-        # Determine whether input is file path or text string
         if os.path.exists(file_path_or_text):
             extracted_text = self.extract_and_clean_text(file_path_or_text)
         else:
@@ -790,32 +822,71 @@ class ResumeAnalyzer:
         if not extracted_text:
             raise EmptyFileError("No readable text found to analyze.")
 
-        # 1. Contact & Sections
+        # 1. Contact, Sections & Single-Pass Skill Extraction
         contact_info = self.extract_contact_info(extracted_text)
         sections = self.extract_sections(extracted_text)
-        detected_skills = self.extract_skills_from_text(extracted_text)
-
-        # 2. 100-Point Quality Score
-        quality_score, section_scores, general_feedback = self.calculate_resume_score(
-            extracted_text, sections, contact_info
+        detected_skills, surface_map, soft_skills = self.extract_skills_with_details(
+            extracted_text
+        )
+        impact_signals = self.extract_impact_signals(
+            sections.get("experience") or extracted_text
         )
 
-        # 3. ATS Keyword Analysis
-        ats_analysis = None
-        all_roles_analysis = self.check_all_roles_compatibility(extracted_text)
+        # 2. 100-Point Quality Score (reusing detected_skills)
+        quality_score, section_scores, general_feedback = self.calculate_resume_score(
+            extracted_text,
+            sections,
+            contact_info,
+            detected_skills=detected_skills,
+        )
+
+        # 3. Trained ML Role Prediction & Quality Calibration
+        ml_role_prediction = self._trained_model.predict_role(
+            extracted_text, detected_skills=detected_skills
+        )
+        word_count = len(extracted_text.split())
+        length_opt = (
+            1.0
+            if 150 <= word_count <= 800
+            else math.exp(-(((word_count - 250) / 180.0) ** 2))
+        )
+        quality_features = [
+            section_scores["contact_info"] / 15.0,
+            section_scores["education"] / 15.0,
+            min(1.0, len(impact_signals["action_verbs"]) / 6.0),
+            min(1.0, len(impact_signals["metrics"]) / 4.0),
+            min(1.0, len(detected_skills) / 15.0),
+            1.0 if section_scores["projects"] >= 10.0 else 0.0,
+            1.0 if section_scores["certifications"] >= 5.0 else 0.0,
+            length_opt,
+        ]
+        ml_quality_assessment = self._trained_model.predict_quality(quality_features)
+
+        # 4. ATS Keyword Analysis across all 4 roles (reusing detected_skills & surface_map)
+        all_roles_analysis = self.check_all_roles_compatibility(
+            extracted_text,
+            detected_skills=detected_skills,
+            surface_map=surface_map,
+        )
 
         if target_role and target_role in TARGET_ROLES:
-            ats_analysis = self.check_ats_compatibility(extracted_text, target_role)
-            # Combine general suggestions with role-specific keyword recommendations
-            combined_feedback = general_feedback + ats_analysis["role_feedback"]
+            ats_analysis = all_roles_analysis[target_role]
         else:
-            # Find best-matching role if no specific role was requested
-            best_role = max(all_roles_analysis.keys(), key=lambda r: all_roles_analysis[r]["ats_compatibility_score"])
+            best_role = max(
+                all_roles_analysis.keys(),
+                key=lambda r: all_roles_analysis[r]["ats_compatibility_score"],
+            )
             ats_analysis = all_roles_analysis[best_role]
-            combined_feedback = general_feedback + ats_analysis["role_feedback"]
 
-        # Word & Character counts
-        word_count = len(extracted_text.split())
+        combined_feedback = general_feedback + ats_analysis["role_feedback"]
+
+        all_surface_terms = sorted(
+            {
+                term
+                for skill in detected_skills
+                for term in ([skill] + list(surface_map.get(skill, set())))
+            }
+        )
 
         return {
             "extracted_text": extracted_text,
@@ -824,11 +895,17 @@ class ResumeAnalyzer:
             "feedback": combined_feedback,
             "contact_info": contact_info,
             "detected_skills": detected_skills,
+            "skill_categories": categorize_skills(detected_skills),
+            "detected_soft_skills": soft_skills,
+            "matched_surface_terms": all_surface_terms,
             "skills_count": len(detected_skills),
+            "impact_signals": impact_signals,
             "ats_analysis": ats_analysis,
             "all_roles_compatibility": {
                 r: data["ats_compatibility_score"] for r, data in all_roles_analysis.items()
             },
+            "ml_role_prediction": ml_role_prediction,
+            "ml_quality_assessment": ml_quality_assessment,
             "word_count": word_count,
             "character_count": len(extracted_text),
             "detected_sections": [k for k, v in sections.items() if v.strip()],

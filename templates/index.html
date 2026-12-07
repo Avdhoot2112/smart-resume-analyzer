@@ -11,13 +11,13 @@
       <svg class="w-4 h-4 text-emerald-600" fill="currentColor" viewBox="0 0 20 20">
         <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/>
       </svg>
-      Capstone Project • Rule-Based AI Engine
+      Trained Offline NLP • {{ total_keywords | default(185) }} Skills & {{ total_aliases | default(245) }} Aliases
     </div>
     <h1 class="text-3xl sm:text-5xl font-extrabold text-slate-900 tracking-tight">
       Smart Resume Analyzer & <span class="bg-gradient-to-r from-emerald-600 to-teal-500 bg-clip-text text-transparent">ATS Feedback</span>
     </h1>
     <p class="text-slate-600 max-w-2xl mx-auto text-base sm:text-lg">
-      Evaluate your resume with a 100-point scoring algorithm, verify keyword alignment against industry target roles, and get actionable improvement recommendations.
+      Evaluate your resume with a 100-point scoring algorithm, TF-IDF Naive Bayes role matching, expanded ATS keyword alignment, and actionable improvement recommendations.
     </p>
   </div>
 
@@ -131,9 +131,12 @@
   <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
     {% for role_name, skills_list in roles_data.items() %}
     <div class="bg-white rounded-xl p-4 border border-slate-200 shadow-sm space-y-2">
-      <div class="flex items-center gap-2 font-bold text-slate-800 text-sm">
-        <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-        {{ role_name }}
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 font-bold text-slate-800 text-sm">
+          <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+          {{ role_name }}
+        </div>
+        <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">{{ skills_list | length }} keywords</span>
       </div>
       <p class="text-xs text-slate-500 line-clamp-2">
         {{ skills_list | join(', ') }}

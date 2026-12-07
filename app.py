@@ -1,7 +1,7 @@
 """
 app.py - Main entry point for the Smart Resume Analyzer Flask backend.
-Modules 1-5: Ingestion, NLP parsing, 100-pt scoring, 4-role ATS checking, smart feedback,
-and responsive HTML/Tailwind dashboard.
+Modules 1-5: Ingestion, NLP parsing, 100-pt scoring, 4-role ATS checking,
+offline-trained ML role & readiness scoring, smart feedback, and HTML/Tailwind dashboard.
 """
 
 from datetime import datetime
@@ -9,7 +9,7 @@ import html
 import os
 import re
 import uuid
-from flask import Flask, jsonify, redirect, render_template, request, url_for
+from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
 from analyzer import (
@@ -27,11 +27,20 @@ from database import (
     save_resume_record,
     update_resume_analysis,
 )
+from keywords_taxonomy import (
+    ACTION_VERB_LEMMAS,
+    SKILL_ALIASES,
+    SKILL_CATEGORIES,
+    get_all_canonical_skills,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
 ALLOWED_EXTENSIONS = {"pdf", "docx"}
 MAX_CONTENT_LENGTH = 5 * 1024 * 1024  # 5 MB limit per specification
+
+_HL_LEFT = r"(?<![A-Za-z0-9_+#.])"
+_HL_RIGHT = r"(?![A-Za-z0-9_+#])(?!\.[A-Za-z0-9])"
 
 
 def _safe_remove(file_path: str) -> None:
@@ -44,18 +53,30 @@ def _safe_remove(file_path: str) -> None:
 
 
 def highlight_keywords_in_text(raw_text: str, matched_keywords: list) -> str:
-    """Safely escape HTML and highlight matched ATS keywords in green."""
+    """
+    Safely escape HTML and highlight matched ATS keywords & aliases in a single pass
+    so nested/overlapping <mark> tags never corrupt HTML output.
+    """
     if not raw_text:
         return ""
 
     escaped = html.escape(raw_text)
-    for kw in matched_keywords:
-        pattern = re.compile(rf"\b({re.escape(kw)})\b", re.IGNORECASE)
-        escaped = pattern.sub(
-            r'<mark class="bg-emerald-400 text-slate-950 font-bold px-1 rounded">\1</mark>',
-            escaped,
-        )
-    return escaped
+    if not matched_keywords:
+        return escaped
+
+    escaped_terms = sorted(
+        {html.escape(str(kw).strip()) for kw in matched_keywords if kw and str(kw).strip()},
+        key=lambda s: (-len(s), s),
+    )
+    if not escaped_terms:
+        return escaped
+
+    alternation = "|".join(re.escape(term) for term in escaped_terms)
+    pattern = re.compile(rf"{_HL_LEFT}({alternation}){_HL_RIGHT}", re.IGNORECASE)
+    return pattern.sub(
+        r'<mark class="bg-emerald-400 text-slate-950 font-bold px-1 rounded">\1</mark>',
+        escaped,
+    )
 
 
 def create_app(test_config=None) -> Flask:
@@ -92,9 +113,12 @@ def create_app(test_config=None) -> Flask:
     @app.route("/", methods=["GET"])
     def home():
         """Home page with drag-and-drop resume upload form and role selector."""
-        # Serve JSON if client does not accept HTML or explicitly requests JSON (e.g. API clients, curl, tests)
         accepts_html = "text/html" in request.accept_mimetypes
-        if not accepts_html or request.headers.get("Accept") == "application/json" or request.args.get("format") == "json":
+        if (
+            not accepts_html
+            or request.headers.get("Accept") == "application/json"
+            or request.args.get("format") == "json"
+        ):
             return jsonify(
                 {
                     "project": "Smart Resume Analyzer with AI-Based Feedback",
@@ -103,9 +127,15 @@ def create_app(test_config=None) -> Flask:
                     "database": os.path.basename(app.config["DATABASE"]),
                     "allowed_extensions": sorted(list(ALLOWED_EXTENSIONS)),
                     "supported_roles": list(TARGET_ROLES.keys()),
+                    "taxonomy_stats": {
+                        "canonical_skills": len(get_all_canonical_skills()),
+                        "aliases": len(SKILL_ALIASES),
+                        "action_verbs": len(ACTION_VERB_LEMMAS),
+                    },
                     "endpoints": {
                         "health": "/api/health",
                         "roles": "/api/roles",
+                        "model_info": "/api/model-info",
                         "upload": "/api/upload",
                         "analyze": "/api/analyze/<id>",
                         "list_resumes": "/api/resumes",
@@ -121,6 +151,8 @@ def create_app(test_config=None) -> Flask:
             roles=roles_list,
             roles_data=TARGET_ROLES,
             recent_resumes=recent_resumes,
+            total_keywords=len(get_all_canonical_skills()),
+            total_aliases=len(SKILL_ALIASES),
         )
 
     @app.route("/dashboard/<int:resume_id>", methods=["GET"])
@@ -128,31 +160,38 @@ def create_app(test_config=None) -> Flask:
         """Interactive Results Dashboard displaying scores, gauges, radar chart, and feedback."""
         resume = get_resume(resume_id, parse_json=True, db_path=app.config["DATABASE"])
         if not resume:
-            return render_template(
-                "index.html",
-                roles=list(TARGET_ROLES.keys()),
-                roles_data=TARGET_ROLES,
-                recent_resumes=[],
-                error=f"Resume #{resume_id} not found.",
-            ), 404
+            return (
+                render_template(
+                    "index.html",
+                    roles=list(TARGET_ROLES.keys()),
+                    roles_data=TARGET_ROLES,
+                    recent_resumes=[],
+                    total_keywords=len(get_all_canonical_skills()),
+                    total_aliases=len(SKILL_ALIASES),
+                    error=f"Resume #{resume_id} not found.",
+                ),
+                404,
+            )
 
         extracted_text = resume.get("extracted_text") or ""
-        target_role = request.args.get("role") or request.args.get("target_role")
-        if target_role not in TARGET_ROLES:
-            target_role = "Data Analyst"  # sensible default
+        requested_role = request.args.get("role") or request.args.get("target_role")
+        target_role = requested_role if requested_role in TARGET_ROLES else None
 
-        # Run complete analysis
+        # Run complete analysis (if no role passed, picks best-matching role automatically)
         analysis = analyzer.analyze_resume(extracted_text, target_role=target_role)
+        resolved_role = analysis["ats_analysis"]["target_role"]
 
-        # Highlight matched skills in raw text
-        matched_skills = analysis.get("ats_analysis", {}).get("matched_skills", [])
-        highlighted = highlight_keywords_in_text(extracted_text, matched_skills)
+        # Highlight matched skills and aliases in raw text
+        highlight_terms = analysis.get("ats_analysis", {}).get(
+            "matched_surface_terms"
+        ) or analysis.get("ats_analysis", {}).get("matched_skills", [])
+        highlighted = highlight_keywords_in_text(extracted_text, highlight_terms)
 
         return render_template(
             "dashboard.html",
             resume=resume,
             analysis=analysis,
-            target_role=target_role,
+            target_role=resolved_role,
             available_roles=list(TARGET_ROLES.keys()),
             highlighted_text=highlighted,
         )
@@ -174,6 +213,7 @@ def create_app(test_config=None) -> Flask:
                             app.config["UPLOAD_FOLDER"]
                         ),
                         "supported_roles": list(TARGET_ROLES.keys()),
+                        "trained_model_loaded": analyzer._trained_model.loaded,
                     }
                 ),
                 200,
@@ -192,13 +232,38 @@ def create_app(test_config=None) -> Flask:
 
     @app.route("/api/roles", methods=["GET"])
     def get_supported_roles():
-        """Return the 4 predefined target roles and their required keyword taxonomies."""
+        """Return the 4 predefined target roles and expanded keyword taxonomies."""
         return (
             jsonify(
                 {
                     "success": True,
                     "roles": TARGET_ROLES,
                     "available_roles": list(TARGET_ROLES.keys()),
+                    "taxonomy_stats": {
+                        "canonical_skills": len(get_all_canonical_skills()),
+                        "aliases": len(SKILL_ALIASES),
+                        "action_verbs": len(ACTION_VERB_LEMMAS),
+                        "categories": {
+                            cat: len(skills) for cat, skills in SKILL_CATEGORIES.items()
+                        },
+                    },
+                }
+            ),
+            200,
+        )
+
+    @app.route("/api/model-info", methods=["GET"])
+    def model_info():
+        """Return metadata & cross-validation metrics for the offline-trained NLP model."""
+        tm = analyzer._trained_model
+        return (
+            jsonify(
+                {
+                    "success": True,
+                    "loaded": tm.loaded,
+                    "vocab_size": len(tm.vocab),
+                    "roles": tm.roles,
+                    "metadata": tm.metadata,
                 }
             ),
             200,
@@ -287,7 +352,6 @@ def create_app(test_config=None) -> Flask:
                 500,
             )
 
-        # Store in SQLite database
         try:
             resume_id = save_resume_record(
                 filename=original_filename,
@@ -330,8 +394,13 @@ def create_app(test_config=None) -> Flask:
                     "feedback": analysis_result["feedback"],
                     "contact_info": analysis_result["contact_info"],
                     "detected_skills": analysis_result["detected_skills"],
+                    "skill_categories": analysis_result["skill_categories"],
+                    "detected_soft_skills": analysis_result["detected_soft_skills"],
+                    "impact_signals": analysis_result["impact_signals"],
                     "ats_analysis": analysis_result["ats_analysis"],
                     "all_roles_compatibility": analysis_result["all_roles_compatibility"],
+                    "ml_role_prediction": analysis_result["ml_role_prediction"],
+                    "ml_quality_assessment": analysis_result["ml_quality_assessment"],
                     "word_count": analysis_result["word_count"],
                     "character_count": analysis_result["character_count"],
                     "preview": preview,
@@ -385,14 +454,19 @@ def create_app(test_config=None) -> Flask:
                     "success": True,
                     "resume_id": resume_id,
                     "filename": resume["filename"],
-                    "target_role": target_role,
+                    "target_role": target_role or analysis["ats_analysis"]["target_role"],
                     "overall_score": analysis["overall_score"],
                     "section_scores": analysis["section_scores"],
                     "feedback": analysis["feedback"],
                     "contact_info": analysis["contact_info"],
                     "detected_skills": analysis["detected_skills"],
+                    "skill_categories": analysis["skill_categories"],
+                    "detected_soft_skills": analysis["detected_soft_skills"],
+                    "impact_signals": analysis["impact_signals"],
                     "ats_analysis": analysis["ats_analysis"],
                     "all_roles_compatibility": analysis["all_roles_compatibility"],
+                    "ml_role_prediction": analysis["ml_role_prediction"],
+                    "ml_quality_assessment": analysis["ml_quality_assessment"],
                     "word_count": analysis["word_count"],
                     "character_count": analysis["character_count"],
                     "status": "analyzed",
@@ -427,6 +501,8 @@ def create_app(test_config=None) -> Flask:
                     roles=list(TARGET_ROLES.keys()),
                     roles_data=TARGET_ROLES,
                     recent_resumes=[],
+                    total_keywords=len(get_all_canonical_skills()),
+                    total_aliases=len(SKILL_ALIASES),
                     error="Page not found.",
                 ),
                 404,

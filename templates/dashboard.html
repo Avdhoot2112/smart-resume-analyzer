@@ -15,6 +15,16 @@
         <span id="targetRoleBadge" class="text-xs font-bold px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
           Target Role: <span id="currentRoleText">{{ target_role or 'General Profile' }}</span>
         </span>
+        {% if analysis.ml_role_prediction %}
+        <span class="text-xs font-bold px-3 py-1 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
+          AI Best Fit: {{ analysis.ml_role_prediction.predicted_role }} ({{ analysis.ml_role_prediction.role_confidence }}%)
+        </span>
+        {% endif %}
+        {% if analysis.ml_quality_assessment %}
+        <span class="text-xs font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+          {{ analysis.ml_quality_assessment.readiness_tier }}
+        </span>
+        {% endif %}
         <span class="text-xs text-slate-400">Analyzed {{ resume.upload_timestamp }}</span>
       </div>
       <h1 class="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
@@ -244,6 +254,80 @@
 
   </div>
 
+  <!-- Cross-Role ATS Alignment & Categorized Skill Inventory -->
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 page-break-avoid">
+
+    <!-- Cross-Role Compatibility & ML Fit -->
+    <div class="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4 print-exact">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-bold text-slate-900">Cross-Role Compatibility</h3>
+        <span class="text-xs font-semibold text-slate-500">Click a role to switch</span>
+      </div>
+      <div class="space-y-3">
+        {% for role_name, role_pct in analysis.all_roles_compatibility.items() %}
+        <button type="button" onclick="document.getElementById('roleSwitcher').value='{{ role_name }}'; switchRole('{{ role_name }}')" class="w-full text-left group">
+          <div class="flex justify-between items-center text-xs mb-1">
+            <span class="font-semibold text-slate-700 group-hover:text-emerald-700 transition-colors">
+              {{ role_name }}
+              {% if analysis.ml_role_prediction and analysis.ml_role_prediction.predicted_role == role_name %}
+              <span class="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-teal-100 text-teal-800 font-bold">ML Top Fit</span>
+              {% endif %}
+            </span>
+            <span class="font-bold text-slate-800">{{ role_pct }}%</span>
+          </div>
+          <div class="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
+            <div class="h-full rounded-full transition-all {% if role_pct >= 70 %}bg-emerald-500{% elif role_pct >= 40 %}bg-amber-500{% else %}bg-rose-400{% endif %}" style="width: {{ role_pct }}%"></div>
+          </div>
+        </button>
+        {% endfor %}
+      </div>
+      {% if analysis.impact_signals %}
+      <div class="pt-3 border-t border-slate-100 flex flex-wrap gap-3 text-xs text-slate-600">
+        <span>Action Verbs Detected: <strong class="text-slate-900">{{ analysis.impact_signals.action_verbs | length }}</strong></span>
+        <span>•</span>
+        <span>Quantified Metrics: <strong class="text-slate-900">{{ analysis.impact_signals.metrics | length }}</strong></span>
+        {% if analysis.detected_soft_skills %}
+        <span>•</span>
+        <span>Soft Skills: <strong class="text-slate-900">{{ analysis.detected_soft_skills | length }}</strong></span>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- Categorized Detected Technical & Soft Skills -->
+    <div class="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4 print-exact">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-bold text-slate-900">All Detected Keywords ({{ analysis.skills_count }})</h3>
+        <span class="text-xs font-semibold text-teal-700 bg-teal-50 px-2 py-0.5 rounded border border-teal-200">Categorized Taxonomy</span>
+      </div>
+      <div class="space-y-2.5 max-h-56 overflow-y-auto custom-scrollbar pr-1">
+        {% for cat, cat_skills in analysis.skill_categories.items() %}
+        <div>
+          <p class="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">{{ cat }}</p>
+          <div class="flex flex-wrap gap-1.5">
+            {% for sk in cat_skills %}
+            <span class="px-2.5 py-0.5 rounded-md text-xs font-medium bg-slate-100 text-slate-800 border border-slate-200">{{ sk }}</span>
+            {% endfor %}
+          </div>
+        </div>
+        {% else %}
+        <p class="text-xs text-slate-400 italic">No recognized technical keywords detected yet.</p>
+        {% endfor %}
+        {% if analysis.detected_soft_skills %}
+        <div>
+          <p class="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">Soft & Leadership Skills</p>
+          <div class="flex flex-wrap gap-1.5">
+            {% for ssk in analysis.detected_soft_skills %}
+            <span class="px-2.5 py-0.5 rounded-md text-xs font-medium bg-indigo-50 text-indigo-800 border border-indigo-200">{{ ssk }}</span>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+
+  </div>
+
   <!-- Smart Improvement Suggestions (Actionable Cards) -->
   <div class="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4 page-break-avoid print-exact">
     <div class="flex items-center justify-between">
@@ -399,10 +483,16 @@
       document.getElementById('currentRoleText').textContent = newRole;
       document.getElementById('cardRoleName').textContent = newRole;
 
-      // Update ATS Scores
+      // Update ATS Scores & Badge Styling
       const atsScore = data.ats_analysis.ats_compatibility_score;
       document.getElementById('atsScoreValue').textContent = atsScore + '%';
       document.getElementById('atsScoreCenterText').textContent = atsScore + '%';
+      const atsBadge = document.getElementById('atsBadge');
+      if (atsBadge) {
+        atsBadge.className = 'text-xs font-bold px-2 py-0.5 rounded-full ' + (
+          atsScore >= 70 ? 'bg-emerald-100 text-emerald-800' : (atsScore >= 40 ? 'bg-amber-100 text-amber-800' : 'bg-rose-100 text-rose-800')
+        );
+      }
       
       const circumference = 314.159;
       const offset = circumference - (circumference * atsScore / 100);
@@ -420,7 +510,7 @@
       matchedContainer.innerHTML = data.ats_analysis.matched_skills.map(skill => `
         <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
           <svg class="w-3 h-3 text-emerald-600" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd"/></svg>
-          ${skill}
+          ${escapeHtml(skill)}
         </span>
       `).join('') || '<p class="text-xs text-slate-400 italic">No direct keyword overlap found for this role yet.</p>';
 
@@ -430,7 +520,7 @@
       missingContainer.innerHTML = data.ats_analysis.missing_skills.map(skill => `
         <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-200">
           <svg class="w-3 h-3 text-rose-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/></svg>
-          ${skill}
+          ${escapeHtml(skill)}
         </span>
       `).join('') || '<p class="text-xs text-emerald-600 font-semibold">100% keyword coverage! No missing required skills.</p>';
 
@@ -443,36 +533,48 @@
             ${idx + 1}
           </div>
           <p class="text-xs sm:text-sm text-slate-700 font-medium leading-relaxed">
-            ${tip}
+            ${escapeHtml(tip)}
           </p>
         </div>
       `).join('');
 
-      // Update Refinement 2: Highlighted Text Display
-      updateKeywordHighlights(data.ats_analysis.matched_skills);
+      // Update Refinement 2: Single-pass Highlighted Text Display (skills + aliases)
+      updateKeywordHighlights(data.ats_analysis.matched_surface_terms || data.ats_analysis.matched_skills);
 
     } catch (err) {
       console.error("Error switching role:", err);
     }
   }
 
-  function updateKeywordHighlights(matchedSkills) {
-    let raw = window.RAW_EXTRACTED_TEXT || "";
-    if (!raw) return;
-
-    // Escape HTML first
-    let escaped = raw
+  function escapeHtml(str) {
+    return String(str)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
 
-    // Highlight each matched skill
-    matchedSkills.forEach(skill => {
-      const pattern = new RegExp(`\\b(${escapeRegExp(skill)})\\b`, 'gi');
-      escaped = escaped.replace(pattern, '<mark class="bg-emerald-400 text-slate-950 font-bold px-1 rounded">$1</mark>');
-    });
+  function updateKeywordHighlights(matchedSkills) {
+    const raw = window.RAW_EXTRACTED_TEXT || "";
+    const container = document.getElementById('highlightedTextDisplay');
+    if (!raw || !container) return;
 
-    document.getElementById('highlightedTextDisplay').innerHTML = escaped;
+    const escaped = escapeHtml(raw);
+    const terms = Array.from(new Set((matchedSkills || []).map(s => escapeHtml(String(s).trim())).filter(Boolean)))
+      .sort((a, b) => b.length - a.length);
+
+    if (terms.length === 0) {
+      container.innerHTML = escaped;
+      return;
+    }
+
+    const alternation = terms.map(escapeRegExp).join('|');
+    const pattern = new RegExp(`(?<![A-Za-z0-9_+#.])(${alternation})(?![A-Za-z0-9_+#])(?!\\.[A-Za-z0-9])`, 'gi');
+    container.innerHTML = escaped.replace(
+      pattern,
+      '<mark class="bg-emerald-400 text-slate-950 font-bold px-1 rounded">$1</mark>'
+    );
   }
 
   function escapeRegExp(string) {
